@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 from random import Random
+from typing import NamedTuple
 
 import torch
 
@@ -59,19 +60,39 @@ def classify(a, b):
     return None
 
 
-def study(module, left, right, spec):
+class Observation(NamedTuple):
+    actual: str | None
+    shape: bool
+    layout: bool
+    analyzer: bool
+
+
+def metadata_decisions(a, b) -> tuple[bool, bool]:
+    """Both baselines see the actual outputs, but cannot inspect their elements."""
+    if a is None or b is None:
+        return a is not b, a is not b
+    if a.shape != b.shape:
+        return True, True
+    # A singleton coordinate is always zero, regardless of its stride.
+    different_stride = any(
+        n > 1 and u != v for n, u, v in zip(a.shape, a.stride(), b.stride(), strict=True)
+    )
+    return False, different_stride
+
+
+def study(module, left, right, spec) -> list[Observation]:
     path = Path(module.__file__)
     source = path.read_text(encoding="utf-8")
     ref = Program.parse(source, left, path.name)
     alt = Program.parse(source, right, path.name)
-    outcomes = []
+    records = []
     for dims in shapes(spec):
         labels = torch.arange(math.prod(dims), dtype=torch.int64).reshape(dims)
         a = observe(getattr(module, left), labels)
         b = observe(getattr(module, right), labels)
         actual = classify(a, b)
-        outcomes.append(actual)
         result = check_shape(ref, alt, dims, 2000)
+        records.append(Observation(actual, *metadata_decisions(a, b), result.status == "different"))
         if result.kind != actual or (result.status == "equivalent") != (actual is None):
             raise AssertionError((path, left, right, dims, actual, result))
         if actual == "values":
@@ -80,33 +101,47 @@ def study(module, left, right, spec):
                 raise AssertionError((path, dims, result))
 
     full = compare(ref, alt, spec)
-    if full.status != ("different" if any(outcomes) else "equivalent"):
+    different = any(row.actual for row in records)
+    if full.status != ("different" if different else "equivalent"):
         raise AssertionError((left, right, full))
-    if any(outcomes):
+    if different:
         confirm(ref, alt, full)
-    return outcomes
+    return records
 
 
 def main():
     rng = Random(2026)
     tested = differing = pairs = shape_only = hits = 0
     expected = 0.0
-    print(f"{'reference / candidate':38}  shapes  diff  kind       P(3 hit)")
+    all_records = []
+    print(f"{'reference / candidate':38}  shapes  diff  kind       P(3 hit)  layout FN/FP")
     for module, left, right, domain in CASES:
-        outcomes = study(module, left, right, domain)
+        records = study(module, left, right, domain)
+        all_records.extend(records)
+        outcomes = [row.actual for row in records]
         n = len(outcomes)
         k = sum(bool(x) for x in outcomes)
         tested += n
         differing += k
         pairs += bool(k)
-        shape_only += any(x in ("shape", "validity") for x in outcomes)
+        shape_only += any(row.shape for row in records)
         # Uniform, without replacement. A trial can use only those three outcomes.
         hits += sum(any(rng.sample(outcomes, SAMPLES)) for _ in range(TRIALS))
         probability = 1 - math.comb(n - k, SAMPLES) / math.comb(n, SAMPLES)
         expected += probability
         kinds = ",".join(sorted(set(filter(None, outcomes)))) or "equal"
-        print(f"{left + ' / ' + right:38}  {n:6}  {k:4}  {kinds:10} {probability:8.2%}")
+        missed = sum(1 for row in records if row.actual and not row.layout)
+        spurious = sum(1 for row in records if row.layout and not row.actual)
+        print(
+            f"{left + ' / ' + right:38}  {n:6}  {k:4}  {kinds:10} {probability:8.2%}"
+            f"     {missed:3}/{spurious:<3}"
+        )
     print(f"PyTorch {torch.__version__}: {tested} comparisons, {differing} differences")
+    print("Per (function pair, shape), positive = different")
+    for method in ("shape", "layout", "analyzer"):
+        tp = sum(1 for row in all_records if row.actual and getattr(row, method))
+        fp = sum(1 for row in all_records if not row.actual and getattr(row, method))
+        print(f"{method:10} TP={tp}  FN={differing - tp}  FP={fp}  TN={tested - differing - fp}")
     print(f"Agreed on all {len(CASES)} pairs. Confirmed all {pairs} pair-level witnesses.")
     print(f"Shape and validity alone: {shape_only}/{pairs} differing pairs")
     print(f"Sample {SAMPLES}: expected {expected:.3f}/{pairs}, {TRIALS}-trial mean {hits / TRIALS}")
