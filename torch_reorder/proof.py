@@ -7,7 +7,7 @@ from math import prod
 
 import z3
 
-from .layout import Chain, Shape, Unsupported, dense, unravel
+from .layout import Chain, Shape, Unsupported, dense, refine, unravel
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,14 @@ def dot(coords: list[z3.ArithRef], strides: Shape) -> z3.ArithRef:
     return z3.Sum([i * step for i, step in zip(coords, strides, strict=True)])
 
 
+def decode(solver: z3.Solver | z3.Optimize, index: z3.ArithRef, dims: Shape) -> list[z3.ArithRef]:
+    coords = [z3.FreshInt("digit") for _ in dims]
+    for coord, n in zip(coords, dims, strict=True):
+        solver.add(0 <= coord, coord < n)
+    solver.add(index == dot(coords, dense(dims)))
+    return coords
+
+
 def preimage(solver: z3.Solver | z3.Optimize, chain: Chain, index: z3.ArithRef) -> z3.ArithRef:
     """Use bounded digits, not nested div/mod, to decode each logical offset.
 
@@ -29,11 +37,7 @@ def preimage(solver: z3.Solver | z3.Optimize, chain: Chain, index: z3.ArithRef) 
     """
     for groups in chain:
         dims, steps = zip(*groups, strict=True)
-        coords = [z3.FreshInt("digit") for _ in dims]
-        for coord, n in zip(coords, dims, strict=True):
-            solver.add(0 <= coord, coord < n)
-        solver.add(index == dot(coords, dense(dims)))
-        index = dot(coords, steps)
+        index = dot(decode(solver, index, dims), steps)
     return index
 
 
@@ -46,8 +50,16 @@ def distinguish(
     index = z3.Int("output_offset")
     solver = z3.Optimize()
     solver.set(timeout=timeout_ms)
-    a = preimage(solver, left, index)
-    b = preimage(solver, right, index)
+    a = b = index
+    # Both functions read the same logical output position. Where possible
+    # share its unique digit tuple instead of solving two decompositions.
+    if left and right and (common := refine(left[0], right[0])) is not None:
+        dims, sa, sb = common
+        coords = decode(solver, index, dims)
+        a, b = dot(coords, sa), dot(coords, sb)
+        left, right = left[1:], right[1:]
+    a = preimage(solver, left, a)
+    b = preimage(solver, right, b)
     solver.add(index >= 0, index < prod(output), a != b)
     solver.minimize(index)
     result = solver.check()

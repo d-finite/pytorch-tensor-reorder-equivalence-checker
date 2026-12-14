@@ -12,7 +12,7 @@ import z3
 
 from torch_reorder.check import compare
 from torch_reorder.frontend import Program
-from torch_reorder.layout import Invalid, Tensor, compose
+from torch_reorder.layout import Invalid, Tensor, compose, refine
 from torch_reorder.proof import preimage
 from torch_reorder.replay import ReplayError, confirm
 
@@ -49,13 +49,19 @@ class Composition(TestCase):
                 if chain:
                     maps.add(chain[0])
         tables = {m: offsets(m) for m in maps}
-        merged = 0
+        merged = shared = 0
         for a, b in product(maps, repeat=2):
+            common = refine(a, b)
+            if common is not None:
+                dims, sa, sb = common
+                self.assertEqual(offsets(zip(dims, sa, strict=True)), tables[a])
+                self.assertEqual(offsets(zip(dims, sb, strict=True)), tables[b])
+                shared += 1
             result = compose(a, b)
             if result is not None:
                 self.assertEqual(offsets(result), [tables[b][i] for i in tables[a]], (a, b))
                 merged += 1
-        self.assertEqual((len(maps), merged), (77, 2041))
+        self.assertEqual((len(maps), merged, shared), (77, 2041, 2041))
 
 
 @skipIf(torch is None, "install the replay extra for independent PyTorch checks")

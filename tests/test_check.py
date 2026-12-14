@@ -93,6 +93,13 @@ class Equivalence(TestCase):
             "equivalent",
         )
 
+    def test_shared_output_digits_keep_the_first_window_mismatch(self):
+        source = (EXAMPLES / "windows.py").read_text()
+        a = Program.parse(source, "windows")
+        b = Program.parse(source, "column_first")
+        result = compare(a, b, "8,224,224,96")
+        self.assertEqual(result.witness, Witness((0, 1, 0), (0, 0, 1, 0), (0, 1, 0, 0)))
+
     def test_shape_change_without_reordering(self):
         self.assertEqual(pair("x.flatten(1)").kind, "shape")
         self.assertEqual(pair("x.flatten(1)", "x.view([2,-1])").status, "equivalent")

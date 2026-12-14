@@ -56,31 +56,45 @@ def runs(shape: Shape, strides: Shape) -> Map:
     return tuple(groups)
 
 
-def compose(first: Map, second: Map) -> Map | None:
-    """Encode second(first(k)) as one permutation, if the middle radices align.
+def refine(
+    first: Map, second: Map, *, invert_first: bool = False
+) -> tuple[Shape, Shape, Shape] | None:
+    """Express two maps on the same digits. Return lengths and both stride tuples.
 
-    A digit of length n and stride s occupies the interval [s, n*s] of
-    place values. Boundaries in the middle come from the storage strides
-    of first and the logical strides of second. Splitting a digit at an
-    integral factor splits it identically on both sides of its map.
+    A digit of length n and stride s occupies [s, n*s] in place values.
+    Each dictionary maps a place value in the shared index to its stride
+    on the other side. Splitting at an integral factor preserves the digit
+    on both sides. The maps here are nonidentity dense permutations.
     """
-    a, middle_out = zip(*first, strict=True)
-    b, target = zip(*second, strict=True)
-    back = dict(zip(middle_out, dense(a), strict=True))
-    forward = dict(zip(dense(b), target, strict=True))
-    boundaries = sorted(back.keys() | forward.keys() | {prod(a)})
+    a, sa = zip(*first, strict=True)
+    b, sb = zip(*second, strict=True)
+    keys, values = (sa, dense(a)) if invert_first else (dense(a), sa)
+    left = dict(zip(keys, values, strict=True))
+    right = dict(zip(dense(b), sb, strict=True))
+    boundaries = sorted(left.keys() | right.keys() | {prod(a)})
     pieces = []
-    src = dst = 1
+    u = v = 1
     for lo, hi in pairwise(boundaries):
         if hi % lo:
             return None  # Partial digit overlap requires the full equations.
         n = hi // lo
-        src = back.get(lo, src)
-        dst = forward.get(lo, dst)
-        pieces.append((src, n, dst))
-        src *= n
-        dst *= n
+        u = left.get(lo, u)
+        v = right.get(lo, v)
+        pieces.append((n, u, v))
+        u *= n
+        v *= n
+    dims, steps_a, steps_b = zip(*reversed(pieces), strict=True)
+    return dims, steps_a, steps_b
+
+
+def compose(first: Map, second: Map) -> Map | None:
+    """At the middle index, read backwards through first and forwards through second."""
+    common = refine(first, second, invert_first=True)
+    if common is None:
+        return None
+    lengths, source, target = common
     # Recover logical order on the first input, then merge adjacent runs.
+    pieces = zip(source, lengths, target, strict=True)
     _, dims, steps = zip(*sorted(pieces, reverse=True), strict=True)
     return runs(dims, steps)
 
