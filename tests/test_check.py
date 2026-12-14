@@ -1,0 +1,201 @@
+from pathlib import Path
+from unittest import TestCase
+from unittest.mock import patch
+
+import z3
+
+from torch_reorder.check import compare, shapes
+from torch_reorder.frontend import Program
+from torch_reorder.layout import Unsupported
+from torch_reorder.proof import Witness
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+
+
+def expression(body):
+    return Program.parse(f"def f(x):\n    return {body}", "f")
+
+
+def pair(a, b="x", spec="2,3,4"):
+    return compare(expression(a), expression(b), spec)
+
+
+class Domains(TestCase):
+    def test_product_in_order(self):
+        self.assertEqual(shapes("1:2, 2:5:2"), ((1, 2), (1, 4), (2, 2), (2, 4)))
+        self.assertEqual(shapes("2:2"), ((2,),))
+
+    def test_excludes_empty_domains_and_unbounded_work(self):
+        for invalid in (
+            "",
+            "0",
+            "-1",
+            "3:2",
+            "1:2:0",
+            "1:2:3:4",
+            "1,",
+            "B,2",
+            "1:4097",
+            "1:100,1:100",
+            str(2**63),
+            "1," * 64 + "1",
+        ):
+            with self.subTest(spec=invalid), self.assertRaises(ValueError):
+                shapes(invalid)
+        with self.assertRaises(ValueError):
+            compare(expression("x"), expression("x"), "1", timeout_ms=0)
+
+
+class Equivalence(TestCase):
+    def test_attention_first_difference(self):
+        source = (EXAMPLES / "attention.py").read_text()
+        left = Program.parse(source, "split")
+        right = Program.parse(source, "direct")
+        self.assertEqual(compare(left, right, "1,1,4").status, "equivalent")
+        result = compare(left, right, "1,3:8,4")
+        self.assertEqual((result.examined, result.total), (1, 6))
+        self.assertEqual(result.kind, "values")
+        self.assertEqual(result.witness, Witness((0, 0, 1, 0), (0, 1, 0), (0, 0, 2)))
+
+    def test_index_maps_include_older_copies(self):
+        changed = "x.flatten().reshape(3,8).transpose(0,1).contiguous().reshape(2,3,4)"
+        self.assertEqual(pair(changed).kind, "values")
+        undone = changed + ".reshape(8,3).transpose(0,1).reshape(2,3,4)"
+        self.assertEqual(pair(undone).status, "equivalent")
+
+    def test_realistic_window_round_trip(self):
+        source = (EXAMPLES / "windows.py").read_text()
+        self.assertEqual(
+            compare(
+                Program.parse(source, "untouched"),
+                Program.parse(source, "round_trip"),
+                "8,224,224,96",
+                timeout_ms=1000,
+            ).status,
+            "equivalent",
+        )
+
+    def test_shape_change_without_reordering(self):
+        self.assertEqual(pair("x.flatten(1)").kind, "shape")
+        self.assertEqual(pair("x.flatten(1)", "x.view([2,-1])").status, "equivalent")
+
+    def test_validity_difference_includes_source_location(self):
+        result = pair("x.transpose(1,2).view(2,12)", "x.transpose(1,2).reshape(2,12)")
+        self.assertEqual(result.kind, "validity")
+        self.assertIn("left: <input>:2:", result.reason)
+        self.assertEqual(result.right_shape, (2, 12))
+
+    def test_invalid_operators(self):
+        for expr in (
+            "x.view(7,-1)",
+            "x.reshape(24,0)",
+            "x.reshape(-1,2,-1)",
+            "x.permute(2,0,0)",
+            "x.transpose(-4,0)",
+            "x.flatten(2,1)",
+        ):
+            with self.subTest(expr=expr):
+                self.assertEqual(pair("x", expr).kind, "validity")
+
+    def test_both_invalid_cannot_pass(self):
+        r = pair("x.reshape(7)", "x.view(7)")
+        self.assertEqual(r.status, "unknown")
+        self.assertIn("both sides invalid", r.reason)
+
+    def test_singletons_allow_view_across_transpose(self):
+        result = pair("x.transpose(-1,1).view(2,4)", "x.reshape(2,4)", "2,1,4")
+        self.assertEqual(result.status, "equivalent")
+
+    def test_negative_axes_and_inference(self):
+        result = pair(
+            "x.permute((0,2,-2)).flatten(-2,-1)", "x.transpose(1,2).contiguous().view(x.size(0),-1)"
+        )
+        self.assertEqual(result.status, "equivalent")
+
+    def test_no_allocation_for_large_inputs(self):
+        r = pair("x.transpose(0,1).reshape(*x.shape)", spec="8192,8192,128")
+        self.assertEqual(r.kind, "values")
+        self.assertNotEqual(r.witness.left_input, r.witness.right_input)
+
+    def test_timeout_cannot_pass(self):
+        with patch("torch_reorder.proof.z3.Optimize") as optimize:
+            optimize.return_value.check.return_value = z3.unknown
+            optimize.return_value.reason_unknown.return_value = "timeout"
+            result = pair("x.transpose(0,1).reshape(*x.shape)")
+        self.assertEqual(result.status, "unknown")
+        self.assertIn("timeout", result.reason)
+        optimize.return_value.model.assert_not_called()
+
+
+class Specialization(TestCase):
+    def test_short_circuit_rebinding_and_early_return(self):
+        source = """
+import torch as th
+
+def f(x):
+    a,b,c = x.size()
+    y = x
+    if 1 <= a < 4 and not (b % 3):
+        x = th.permute(y, [0,2,1])
+        if b == 3 or x.sum() > 0:
+            return x.transpose(-2,-1)
+    return y
+"""
+        result = compare(Program.parse(source, "f"), expression("x"), "1:4,3,1:4")
+        self.assertEqual((result.status, result.examined), ("equivalent", 16))
+
+    def test_star_expansion_and_slice(self):
+        r = pair("x.reshape(*x.shape[:2], -1)", "x.reshape(x.shape[::-1]).reshape(2,3,4)")
+        self.assertEqual(r.status, "equivalent")
+
+    def test_unresolved_shape_does_not_hide_later_difference(self):
+        fn = Program.parse(
+            """
+def f(x):
+    if x.size(0) == 1:
+        return x.relu()
+    return x.transpose(1,2)
+""",
+            "f",
+        )
+        result = compare(fn, expression("x"), "1:2,3,4")
+        self.assertEqual((result.kind, result.shape), ("shape", (2, 3, 4)))
+
+    def test_first_unresolved_input_is_reported(self):
+        fn = Program.parse(
+            """
+def f(x):
+    if x.shape[0] == 3:
+        return x.sum()
+    return x
+""",
+            "f",
+        )
+        self.assertEqual(compare(fn, fn, "1:2,4").status, "equivalent")
+        r = compare(fn, fn, "1:4,4")
+        self.assertEqual((r.status, r.shape, r.examined), ("unknown", (3, 4), 4))
+
+    def test_unsupported_constructs_cannot_pass(self):
+        for expr in (
+            "x.sum()",
+            "x[0]",
+            "x + x",
+            "x.view(True)",
+            "x.reshape(1//0)",
+            "x.shape[77]",
+            "x.unsqueeze(0)",
+            "x.flatten(out=x)",
+            "y",
+            "x.shape",
+        ):
+            with self.subTest(expr=expr):
+                self.assertEqual(pair(expr, expr).status, "unknown")
+
+    def test_reject_import_shadowing_and_decorators(self):
+        for source in (
+            "import torch as x\ndef f(x): return x",
+            "@cached\ndef f(x): return x",
+            "import torch\ndef f(x):\n    torch = x\n    return torch",
+        ):
+            with self.assertRaises(Unsupported):
+                Program.parse(source, "f")

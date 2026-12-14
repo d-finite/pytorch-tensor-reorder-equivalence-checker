@@ -1,0 +1,116 @@
+"""Run from the project root with python -m examples.study."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from random import Random
+
+import torch
+
+from torch_reorder.check import check_shape, compare, shapes
+from torch_reorder.frontend import Program
+from torch_reorder.replay import confirm
+
+from . import attention, video, windows
+
+# Declare pairs and domains up front. The expected verdict comes from executing
+# both functions independently, never from the case names or the analyzer.
+SPLIT = "1:2,1:8,2:8:2"
+MERGE = "1:2,1:3,1:4,1:3"
+IMAGE = "1:2,2:8:2,2:8:2,1:3"
+VIDEO = "1:2,1:4,1:3,1:3,1:2"
+CASES = [
+    (attention, "split", "by_permutation", SPLIT),
+    (attention, "split", "fast_path", SPLIT),
+    (attention, "split", "direct", SPLIT),
+    (attention, "split", "stale_fast_path", SPLIT),
+    (attention, "merge", "copy_then_view", MERGE),
+    (attention, "merge", "view_only", MERGE),
+    (windows, "windows", "by_transpose", IMAGE),
+    (windows, "windows", "four_in_a_row", IMAGE),
+    (windows, "windows", "column_first", IMAGE),
+    (windows, "windows", "keep_batch", IMAGE),
+    (windows, "untouched", "round_trip", IMAGE),
+    (video, "temporal", "spatial_first", VIDEO),
+    (video, "temporal", "direct", VIDEO),
+    (video, "temporal", "channels_first", VIDEO),
+]
+SAMPLES = 3
+TRIALS = 1000
+
+
+def observe(fn, x):
+    try:
+        return fn(x)
+    except (RuntimeError, IndexError):
+        return None
+
+
+def classify(a, b):
+    if a is None and b is None:
+        raise AssertionError("both functions failed on an experiment input")
+    if a is None or b is None:
+        return "validity"
+    if a.shape != b.shape:
+        return "shape"
+    if not torch.equal(a, b):
+        return "values"
+    return None
+
+
+def study(module, left, right, spec):
+    path = Path(module.__file__)
+    source = path.read_text(encoding="utf-8")
+    ref = Program.parse(source, left, path.name)
+    alt = Program.parse(source, right, path.name)
+    outcomes = []
+    for dims in shapes(spec):
+        labels = torch.arange(math.prod(dims), dtype=torch.int64).reshape(dims)
+        a = observe(getattr(module, left), labels)
+        b = observe(getattr(module, right), labels)
+        actual = classify(a, b)
+        outcomes.append(actual)
+        result = check_shape(ref, alt, dims, 2000)
+        if result.kind != actual or (result.status == "equivalent") != (actual is None):
+            raise AssertionError((path, left, right, dims, actual, result))
+        if actual == "values":
+            w = result.witness
+            if not w or a[w.output] != labels[w.left_input] or b[w.output] != labels[w.right_input]:
+                raise AssertionError((path, dims, result))
+
+    full = compare(ref, alt, spec)
+    if full.status != ("different" if any(outcomes) else "equivalent"):
+        raise AssertionError((left, right, full))
+    if any(outcomes):
+        confirm(ref, alt, full)
+    return outcomes
+
+
+def main():
+    rng = Random(2026)
+    tested = differing = pairs = shape_only = hits = 0
+    expected = 0.0
+    print(f"{'reference / candidate':38}  shapes  diff  kind       P(3 hit)")
+    for module, left, right, domain in CASES:
+        outcomes = study(module, left, right, domain)
+        n = len(outcomes)
+        k = sum(bool(x) for x in outcomes)
+        tested += n
+        differing += k
+        pairs += bool(k)
+        shape_only += any(x in ("shape", "validity") for x in outcomes)
+        # Uniform, without replacement. A trial can use only those three outcomes.
+        hits += sum(any(rng.sample(outcomes, SAMPLES)) for _ in range(TRIALS))
+        probability = 1 - math.comb(n - k, SAMPLES) / math.comb(n, SAMPLES)
+        expected += probability
+        kinds = ",".join(sorted(set(filter(None, outcomes)))) or "equal"
+        print(f"{left + ' / ' + right:38}  {n:6}  {k:4}  {kinds:10} {probability:8.2%}")
+    print(f"PyTorch {torch.__version__}: {tested} comparisons, {differing} differences")
+    print(f"Agreed on all {len(CASES)} pairs. Confirmed all {pairs} pair-level witnesses.")
+    print(f"Shape and validity alone: {shape_only}/{pairs} differing pairs")
+    print(f"Sample {SAMPLES}: expected {expected:.3f}/{pairs}, {TRIALS}-trial mean {hits / TRIALS}")
+
+
+if __name__ == "__main__":
+    main()
