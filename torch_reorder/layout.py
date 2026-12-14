@@ -7,6 +7,7 @@ Storage offsets are measured in elements. Axes of length one never move them.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import pairwise
 from math import prod
 
 Shape = tuple[int, ...]
@@ -55,6 +56,35 @@ def runs(shape: Shape, strides: Shape) -> Map:
     return tuple(groups)
 
 
+def compose(first: Map, second: Map) -> Map | None:
+    """Encode second(first(k)) as one permutation, if the middle radices align.
+
+    A digit of length n and stride s occupies the interval [s, n*s] of
+    place values. Boundaries in the middle come from the storage strides
+    of first and the logical strides of second. Splitting a digit at an
+    integral factor splits it identically on both sides of its map.
+    """
+    a, middle_out = zip(*first, strict=True)
+    b, target = zip(*second, strict=True)
+    back = dict(zip(middle_out, dense(a), strict=True))
+    forward = dict(zip(dense(b), target, strict=True))
+    boundaries = sorted(back.keys() | forward.keys() | {prod(a)})
+    pieces = []
+    src = dst = 1
+    for lo, hi in pairwise(boundaries):
+        if hi % lo:
+            return None  # Partial digit overlap requires the full equations.
+        n = hi // lo
+        src = back.get(lo, src)
+        dst = forward.get(lo, dst)
+        pieces.append((src, n, dst))
+        src *= n
+        dst *= n
+    # Recover logical order on the first input, then merge adjacent runs.
+    _, dims, steps = zip(*sorted(pieces, reverse=True), strict=True)
+    return runs(dims, steps)
+
+
 def repartition(groups: Map, target: Shape) -> Shape | None:
     """Split each linear run into whole target axes. No axis may straddle runs."""
     steps = [1] * len(target)
@@ -96,9 +126,14 @@ class Tensor:
     @property
     def mapping(self) -> Chain:
         current = runs(self.shape, self.strides)
-        if not current or (len(current) == 1 and current[0][1] == 1):
-            return self.history
-        return (current, *self.history)
+        for i, previous in enumerate(self.history):
+            if len(current) <= 1:  # One dense run is the identity.
+                return self.history[i:]
+            merged = compose(current, previous)
+            if merged is None:
+                return (current, *self.history[i:])
+            current = merged
+        return (current,) if len(current) > 1 else ()
 
     def contiguous(self) -> Tensor:
         return Tensor(self.shape, dense(self.shape), self.mapping)

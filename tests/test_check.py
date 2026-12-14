@@ -63,6 +63,24 @@ class Equivalence(TestCase):
         undone = changed + ".reshape(8,3).transpose(0,1).reshape(2,3,4)"
         self.assertEqual(pair(undone).status, "equivalent")
 
+    def test_different_copy_boundaries_need_no_solver(self):
+        def swaps(*axes):
+            return "x" + "".join(f".transpose({i},{i + 1}).contiguous()" for i in axes)
+
+        with patch("torch_reorder.proof.z3.Optimize") as optimize:
+            disjoint = pair(swaps(0, 2), swaps(2, 0), "10,20,30,40")
+            reversal = pair(swaps(0, 1, 0), swaps(1, 0, 1), "100,200,300")
+            self.assertEqual((disjoint.status, reversal.status), ("equivalent", "equivalent"))
+            optimize.assert_not_called()
+        # Adjacent swaps do not commute, even when all axis lengths coincide.
+        self.assertEqual(pair(swaps(0, 1), swaps(1, 0), "3,3,3").kind, "values")
+
+    def test_crossing_factors_keep_both_maps(self):
+        a = expression("x.transpose(0,1).contiguous().view(2,3).transpose(0,1)")
+        self.assertEqual(len(a.run((2, 3)).mapping), 2)
+        result = compare(a, expression("x.reshape(3,2)"), "2,3")
+        self.assertEqual(result.witness, Witness((0, 1), (1, 1), (0, 1)))
+
     def test_realistic_window_round_trip(self):
         source = (EXAMPLES / "windows.py").read_text()
         self.assertEqual(

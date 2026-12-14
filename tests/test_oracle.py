@@ -11,7 +11,7 @@ import z3
 
 from torch_reorder.check import compare
 from torch_reorder.frontend import Program
-from torch_reorder.layout import Invalid, Tensor
+from torch_reorder.layout import Invalid, Tensor, compose
 from torch_reorder.proof import preimage
 from torch_reorder.replay import ReplayError, confirm
 
@@ -27,6 +27,34 @@ except ModuleNotFoundError as exc:
 def factorizations(n):
     factors = [i for i in range(1, n + 1) if n % i == 0]
     return [s for r in range(1, 5) for s in product(factors, repeat=r) if prod(s) == n]
+
+
+class Composition(TestCase):
+    def test_all_two_stage_permutations_of_24_elements(self):
+        # A direct table of offsets, independent of both refinement and Z3.
+        def offsets(groups):
+            dims, steps = zip(*groups, strict=True)
+            return [
+                sum(i * s for i, s in zip(coords, steps, strict=True))
+                for coords in product(*map(range, dims))
+            ]
+
+        maps = set()
+        for shape in factorizations(24):
+            if 1 in shape:
+                continue
+            for order in permutations(range(len(shape))):
+                chain = Tensor.input(shape).permute(order).mapping
+                if chain:
+                    maps.add(chain[0])
+        tables = {m: offsets(m) for m in maps}
+        merged = 0
+        for a, b in product(maps, repeat=2):
+            result = compose(a, b)
+            if result is not None:
+                self.assertEqual(offsets(result), [tables[b][i] for i in tables[a]], (a, b))
+                merged += 1
+        self.assertEqual((len(maps), merged), (77, 2041))
 
 
 @skipIf(torch is None, "install the replay extra for independent PyTorch checks")

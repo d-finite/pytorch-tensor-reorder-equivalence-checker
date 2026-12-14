@@ -7,7 +7,7 @@ from math import prod
 
 import z3
 
-from .layout import Chain, Run, Shape, Unsupported, dense, unravel
+from .layout import Chain, Shape, Unsupported, dense, unravel
 
 
 @dataclass(frozen=True)
@@ -27,20 +27,12 @@ def preimage(solver: z3.Solver | z3.Optimize, chain: Chain, index: z3.ArithRef) 
     For any in-bounds offset these constraints have exactly one digit tuple.
     The same digits read with storage strides give the next offset.
     """
-    digits: dict[Run, z3.ArithRef] = {}
     for groups in chain:
         dims, steps = zip(*groups, strict=True)
-        logical = tuple(zip(dims, dense(dims), strict=True))
-        # Adjacent copies sometimes differ only by an axis permutation.
-        # A matching (length, stride) identifies the exact same bounded digit.
-        if digits.keys() == set(logical):
-            coords = [digits[run] for run in logical]
-        else:
-            coords = [z3.FreshInt("digit") for _ in dims]
-            for coord, n in zip(coords, dims, strict=True):
-                solver.add(0 <= coord, coord < n)
-            solver.add(index == dot(coords, dense(dims)))
-        digits = dict(zip(groups, coords, strict=True))
+        coords = [z3.FreshInt("digit") for _ in dims]
+        for coord, n in zip(coords, dims, strict=True):
+            solver.add(0 <= coord, coord < n)
+        solver.add(index == dot(coords, dense(dims)))
         index = dot(coords, steps)
     return index
 
