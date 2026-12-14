@@ -111,6 +111,11 @@ class Equivalence(TestCase):
             "x.permute(2,0,0)",
             "x.transpose(-4,0)",
             "x.flatten(2,1)",
+            "x.unflatten(1, (2,-1))",
+            "x.unflatten(0, ())",
+            "x.squeeze(-4)",
+            "x.unsqueeze(4)",
+            "x.moveaxis(3,1)",
         ):
             with self.subTest(expr=expr):
                 self.assertEqual(pair("x", expr).kind, "validity")
@@ -130,6 +135,20 @@ class Equivalence(TestCase):
         )
         self.assertEqual(result.status, "equivalent")
 
+    def test_insert_remove_and_split_axes_without_copying(self):
+        a = "x.swapdims(0,2).unflatten(0, [-1,2]).unsqueeze(-2).squeeze()"
+        b = "x.reshape(2,3,2,2).permute(2,3,1,0)"
+        self.assertEqual(pair(a, b).status, "equivalent")
+        self.assertEqual(pair("x.squeeze(1)").status, "equivalent")
+        self.assertEqual(pair("x.squeeze()", spec="1,1").status, "unknown")
+        self.assertEqual(pair("x.unsqueeze(-4)", "x.view(1,2,3,4)").status, "equivalent")
+        # The axes still cannot be combined by a view after removing a singleton.
+        self.assertEqual(pair("x.transpose(0,1).unsqueeze(1).squeeze(1).view(-1)").kind, "validity")
+
+    def test_moving_an_axis_preserves_order_of_the_others(self):
+        self.assertEqual(pair("x.moveaxis(-1,0)", "x.permute(2,0,1)").status, "equivalent")
+        self.assertEqual(pair("x.movedim(0,-1)", "x.permute(1,2,0)").status, "equivalent")
+
     def test_no_allocation_for_large_inputs(self):
         r = pair("x.transpose(0,1).reshape(*x.shape)", spec="8192,8192,128")
         self.assertEqual(r.kind, "values")
@@ -146,6 +165,28 @@ class Equivalence(TestCase):
 
 
 class Specialization(TestCase):
+    def test_shape_comparisons_preserve_python_sequence_types(self):
+        fn = Program.parse(
+            """
+from torch import Tensor
+
+def f(x: Tensor) -> Tensor:
+    y: Tensor = x
+    if len(y.size()) == y.ndim == 2 and y.shape == (2, 3) and y.shape != [2, 3]:
+        return y.swapaxes(0, 1)
+    return y
+""",
+            "f",
+        )
+        self.assertEqual(fn.run((2, 3)).shape, (3, 2))
+        self.assertEqual(fn.run((2, 4)).shape, (2, 4))
+
+    def test_integer_arguments_must_be_exact(self):
+        source = "def f(x, n): return x.unflatten(0, (n, -1))"
+        for n in (True, 2**63):
+            with self.assertRaises(Unsupported):
+                Program.parse(source, "f", constants={"n": n})
+
     def test_short_circuit_rebinding_and_early_return(self):
         source = """
 import torch as th
@@ -201,7 +242,9 @@ def f(x):
             "x.view(True)",
             "x.reshape(1//0)",
             "x.shape[77]",
-            "x.unsqueeze(0)",
+            "x.unsqueeze_(0)",
+            "x.movedim((0,1),(1,0))",
+            "x.squeeze((0,1))",
             "x.flatten(out=x)",
             "y",
             "x.shape",
@@ -214,6 +257,8 @@ def f(x):
             "import torch as x\ndef f(x): return x",
             "@cached\ndef f(x): return x",
             "import torch\ndef f(x):\n    torch = x\n    return torch",
+            "def f(x):\n    return x.reshape(len(x.shape),-1)\n    len = 0",
+            "import torch as Tensor\nfrom torch import Tensor\ndef f(x): return x",
         ):
             with self.assertRaises(Unsupported):
                 Program.parse(source, "f")

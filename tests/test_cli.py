@@ -20,6 +20,23 @@ def invoke(*args):
 
 
 class CommandLine(TestCase):
+    def test_bind_arguments_by_name_in_both_functions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "functions.py"
+            path.write_text(
+                "def f(x, dim, groups): return x.unflatten(dim,(groups,-1))\n"
+                "def g(x, groups, dim): return x.reshape(2,groups,3)\n"
+            )
+            args = (str(path), "f", "g", "--shape", "2,6")
+            code, _, err = invoke(*args, "--arg", "groups=2", "--arg", "dim=-1")
+            self.assertEqual((code, err), (0, ""))
+            for params in ([], ["dim=1"], ["dim=1", "n=2"], ["dim=1", "dim=2"], ["groups=2.0"]):
+                with self.subTest(params=params):
+                    options = [s for param in params for s in ("--arg", param)]
+                    code, out, err = invoke(*args, *options)
+                    self.assertEqual((code, out), (2, ""))
+                    self.assertIn("error", err)
+
     def test_success_and_separate_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             other = Path(tmp) / "new.py"

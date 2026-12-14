@@ -14,6 +14,18 @@ from .layout import Unsupported
 from .replay import confirm
 
 
+def parse_constants(items: list[str]) -> dict[str, int]:
+    result = {}
+    for item in items:
+        name, _, value = item.partition("=")
+        if not name.isidentifier() or not value.removeprefix("-").isdecimal():
+            raise ValueError(f"expected --arg NAME=INTEGER, got {item!r}")
+        if name in result:
+            raise ValueError(f"duplicate argument: {name}")
+        result[name] = int(value)
+    return result
+
+
 def describe(result: Result) -> str:
     lines = [result.status.upper() + (f" ({result.kind})" if result.kind else "")]
     if result.total:
@@ -47,6 +59,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("right", help="candidate function name")
     parser.add_argument("--other", type=Path, help="candidate source (default: same file)")
     parser.add_argument("--shape", required=True, help="positive axes as N or LO:HI[:STEP]")
+    parser.add_argument(
+        "--arg",
+        action="append",
+        default=[],
+        metavar="NAME=INTEGER",
+        help="fix an integer parameter in both functions (repeat for multiple parameters)",
+    )
     parser.add_argument("--timeout-ms", type=int, default=2000, help="per Z3 query (default 2000)")
     parser.add_argument("--json", action="store_true", help="print structured results")
     parser.add_argument(
@@ -57,8 +76,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         source = args.source.read_text(encoding="utf-8")
         other = args.other.read_text(encoding="utf-8") if args.other else source
-        left = Program.parse(source, args.left, str(args.source))
-        right = Program.parse(other, args.right, str(args.other or args.source))
+        constants = parse_constants(args.arg)
+        left = Program.parse(source, args.left, str(args.source), constants=constants)
+        right = Program.parse(
+            other, args.right, str(args.other or args.source), constants=constants
+        )
         result = compare(left, right, args.shape, timeout_ms=args.timeout_ms)
         if args.replay and result.status == "different":
             try:

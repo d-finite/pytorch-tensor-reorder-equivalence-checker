@@ -4,6 +4,7 @@ from dataclasses import replace
 from functools import cache
 from itertools import permutations, product
 from math import prod
+from pathlib import Path
 from random import Random
 from unittest import TestCase, skipIf
 
@@ -59,6 +60,41 @@ class Composition(TestCase):
 
 @skipIf(torch is None, "install the replay extra for independent PyTorch checks")
 class TorchOracle(TestCase):
+    def test_parameterized_channel_shuffle_and_replay(self):
+        examples = Path(__file__).resolve().parents[1] / "examples"
+        constants = {"groups": 2}
+        ref = Program.parse(
+            (examples / "upstream.py").read_text(), "channel_shuffle", constants=constants
+        )
+        candidates = (examples / "rewrites.py").read_text()
+        good = Program.parse(candidates, "shuffle", constants=constants)
+        bad = Program.parse(candidates, "inverse_shuffle", constants=constants)
+        spec = "1,2:8:2,1,1"
+        self.assertEqual(compare(ref, good, spec).status, "equivalent")
+        result = compare(ref, bad, spec)
+        self.assertEqual(result.shape, (1, 6, 1, 1))
+        self.assertIn("confirmed values 3 and 2", confirm(ref, bad, result))
+
+    def test_functional_axis_operations_match_pytorch(self):
+        source = """
+import torch as t
+
+def f(x, i, j):
+    y = t.moveaxis(x, i, j)
+    z = t.squeeze(t.unsqueeze(y, -2), -2)
+    return t.unflatten(t.swapdims(z, 0, 2), 1, (1, -1))
+"""
+        data = torch.arange(24).reshape(2, 3, 4)
+        for i, j in product(range(-3, 3), repeat=2):
+            fn = Program.parse(source, "f", constants={"i": i, "j": j})
+            model = fn.run(tuple(data.shape))
+            actual = torch.moveaxis(data, i, j).swapdims(0, 2).unflatten(1, (1, -1))
+            self.assertEqual(model.shape, tuple(actual.shape))
+            self.assertEqual(model.history, ())
+            for n, step, expected in zip(model.shape, model.strides, actual.stride(), strict=True):
+                if n > 1:
+                    self.assertEqual(step, expected)
+
     def test_view_and_reshape_after_permutations(self):
         cases = 0
         for dims in [(1, 1, 1), (2, 1, 3), (2, 2, 3), (2, 1, 3, 2), (2, 3, 2, 2)]:

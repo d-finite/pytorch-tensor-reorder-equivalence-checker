@@ -20,7 +20,7 @@ def run_trusted(program: Program, x: Any) -> Any:
     scope: dict[str, Any] = {}
     exec(compile(program.source, program.filename, "exec", dont_inherit=True), scope)
     try:
-        return scope[program.function.name](x)
+        return scope[program.function.name](x, *(value for _, value in program.constants))
     except (RuntimeError, IndexError) as exc:
         return exc
 

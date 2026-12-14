@@ -171,6 +171,29 @@ class Tensor:
         order[i], order[j] = order[j], order[i]
         return self.permute(tuple(order))
 
+    def movedim(self, source: int, destination: int) -> Tensor:
+        rank = len(self.shape)
+        order = list(range(rank))
+        moved = order.pop(axis(source, rank))
+        order.insert(axis(destination, rank), moved)
+        return self.permute(tuple(order))
+
+    def unsqueeze(self, dim: int) -> Tensor:
+        i = axis(dim, len(self.shape) + 1)
+        return self.reshape((*self.shape[:i], 1, *self.shape[i:]), view=True)
+
+    def squeeze(self, dim: int | None = None) -> Tensor:
+        selected = None if dim is None else axis(dim, len(self.shape))
+        kept = tuple(n for i, n in enumerate(self.shape) if n != 1 or selected not in (None, i))
+        return self.reshape(kept, view=True)
+
+    def unflatten(self, dim: int, sizes: Shape) -> Tensor:
+        i = axis(dim, len(self.shape))
+        if not sizes:
+            raise Invalid("unflatten requires at least one size")
+        parts = infer(sizes, self.shape[i])
+        return self.reshape((*self.shape[:i], *parts, *self.shape[i + 1 :]), view=True)
+
     def flatten(self, start: int = 0, end: int = -1) -> Tensor:
         dims = self.shape
         lo, hi = axis(start, len(dims)), axis(end, len(dims))

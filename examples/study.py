@@ -13,7 +13,7 @@ from torch_reorder.check import check_shape, compare, shapes
 from torch_reorder.frontend import Program
 from torch_reorder.replay import confirm
 
-from . import attention, video, windows
+from . import attention, rewrites, upstream, video, windows
 
 # Declare pairs and domains up front. The expected verdict comes from executing
 # both functions independently, never from the case names or the analyzer.
@@ -41,9 +41,9 @@ SAMPLES = 3
 TRIALS = 1000
 
 
-def observe(fn, x):
+def observe(fn, x, **constants):
     try:
-        return fn(x)
+        return fn(x, **constants)
     except (RuntimeError, IndexError):
         return None
 
@@ -80,25 +80,29 @@ def metadata_decisions(a, b) -> tuple[bool, bool]:
     return False, different_stride
 
 
-def study(module, left, right, spec) -> list[Observation]:
+def load_program(module, name, constants):
     path = Path(module.__file__)
-    source = path.read_text(encoding="utf-8")
-    ref = Program.parse(source, left, path.name)
-    alt = Program.parse(source, right, path.name)
+    return Program.parse(path.read_text(encoding="utf-8"), name, path.name, constants=constants)
+
+
+def study(module, left, right, spec, *, other=None, **constants) -> list[Observation]:
+    other = other or module
+    ref = load_program(module, left, constants)
+    alt = load_program(other, right, constants)
     records = []
     for dims in shapes(spec):
         labels = torch.arange(math.prod(dims), dtype=torch.int64).reshape(dims)
-        a = observe(getattr(module, left), labels)
-        b = observe(getattr(module, right), labels)
+        a = observe(getattr(module, left), labels, **constants)
+        b = observe(getattr(other, right), labels, **constants)
         actual = classify(a, b)
         result = check_shape(ref, alt, dims, 2000)
         records.append(Observation(actual, *metadata_decisions(a, b), result.status == "different"))
         if result.kind != actual or (result.status == "equivalent") != (actual is None):
-            raise AssertionError((path, left, right, dims, actual, result))
+            raise AssertionError((left, right, constants, dims, actual, result))
         if actual == "values":
             w = result.witness
             if not w or a[w.output] != labels[w.left_input] or b[w.output] != labels[w.right_input]:
-                raise AssertionError((path, dims, result))
+                raise AssertionError((left, right, constants, dims, result))
 
     full = compare(ref, alt, spec)
     different = any(row.actual for row in records)
@@ -107,6 +111,28 @@ def study(module, left, right, spec) -> list[Observation]:
     if different:
         confirm(ref, alt, full)
     return records
+
+
+def study_upstream():
+    print("\nUpstream functions vs our rewrites (separate from the synthetic cases)")
+    for left, right, parameter, sizes in [
+        ("channel_shuffle", "shuffle", "groups", (1, 2, 3, 4)),
+        ("channel_shuffle", "inverse_shuffle", "groups", (1, 2, 3, 4)),
+        ("window_partition", "partition", "window_size", (2, 4, 7)),
+        ("window_partition", "column_major", "window_size", (2, 4, 7)),
+    ]:
+        rows = []
+        for n in sizes:
+            if parameter == "groups":
+                spec = f"1:2,{n}:{4 * n}:{n},2,3"
+            else:
+                side = f"{n}:{3 * n}:{n}"
+                spec = f"1:2,{side},{side},3"
+            rows.extend(study(upstream, left, right, spec, other=rewrites, **{parameter: n}))
+        diffs = sum(row.actual == "values" for row in rows)
+        if any(row.actual not in (None, "values") for row in rows):
+            raise AssertionError(f"unexpected validity or shape change in {right}")
+        print(f"{left} / {right}: {diffs}/{len(rows)} value differences, all verdicts agree")
 
 
 def main():
@@ -145,6 +171,7 @@ def main():
     print(f"Agreed on all {len(CASES)} pairs. Confirmed all {pairs} pair-level witnesses.")
     print(f"Shape and validity alone: {shape_only}/{pairs} differing pairs")
     print(f"Sample {SAMPLES}: expected {expected:.3f}/{pairs}, {TRIALS}-trial mean {hits / TRIALS}")
+    study_upstream()
 
 
 if __name__ == "__main__":
